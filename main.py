@@ -1,4 +1,6 @@
-"""Личное хранилище в Telegram: программы, сайты, хосты и другие файлы.
+"""Хранилище в Telegram: программы, сайты, хосты и другие файлы.
+
+Добавляет, переносит и удаляет только владелец. Остальные смотрят и скачивают.
 
 Версия для хостинга. На диске ничего не хранит: файлы лежат в Telegram,
 а их список (storage.json) - в закреплённом сообщении чата с владельцем.
@@ -37,6 +39,7 @@ CATEGORIES = ["Программы", "Сайты", "Хосты", "Другое"]
 DEFAULT = len(CATEGORIES) - 1
 
 dp = Dispatcher()
+dp.message.filter(F.chat.type == "private")  # в группах бот молчит
 
 menu = ReplyKeyboardMarkup(
     keyboard=[
@@ -54,6 +57,13 @@ HELP = (
     "Любое слово в чате ищет по названиям.\n\n"
     "Не открепляйте и не удаляйте сообщение с файлом storage.json: в нём список сохранённого."
 )
+
+GUEST_HELP = (
+    "Здесь можно посмотреть и скачать файлы.\n\n"
+    "Кнопки разделов показывают список.\n"
+    "Любое слово в чате ищет по названиям."
+)
+LINK = r"(?i)^https?://\S+"
 
 
 # ---------- Данные ----------
@@ -176,7 +186,7 @@ def item_buttons(item_id: str) -> InlineKeyboardMarkup:
 def list_view(cat: int, page: int) -> tuple[str, InlineKeyboardMarkup | None]:
     found = [(i, x) for i, x in db["items"].items() if x["cat"] == cat][::-1]
     if not found:
-        return f"{CATEGORIES[cat]}: пока пусто. Пришлите файл или ссылку.", None
+        return f"{CATEGORIES[cat]}: пока пусто.", None
     pages = (len(found) - 1) // PAGE + 1
     page = max(0, min(page, pages - 1))
     rows = [[button(x["name"][:60], f"get:{i}")] for i, x in found[page * PAGE:(page + 1) * PAGE]]
@@ -202,17 +212,13 @@ async def ignore_pin(message: Message):
     """Служебное сообщение «закреплено» не требует ответа."""
 
 
-@dp.message(lambda m: not is_owner(m))
-async def stranger(message: Message):
-    if not OWNER_ID and message.from_user:
-        await message.answer(f"Ваш ID: {message.from_user.id}\nДобавьте его на хостинге в переменную OWNER_ID.")
-    else:
-        await message.answer("Это личный бот.")
+def is_guest(event: Message | CallbackQuery) -> bool:
+    return not is_owner(event)
 
 
-@dp.callback_query(lambda c: not is_owner(c))
-async def stranger_click(call: CallbackQuery):
-    await call.answer("Это личный бот.")
+@dp.message(is_guest, ~F.text | F.text.regexp(LINK))
+async def guest_upload(message: Message):
+    await message.answer("Добавлять файлы может только владелец. Вам доступны просмотр и скачивание.")
 
 
 # ---------- Сообщения ----------
@@ -221,10 +227,13 @@ async def stranger_click(call: CallbackQuery):
 @dp.message(Command("help"))
 @dp.message(F.text == "Помощь")
 async def help_(message: Message):
-    await message.answer(HELP, reply_markup=menu)
+    if not OWNER_ID:
+        await message.answer(f"Ваш ID: {message.from_user.id}\nДобавьте его на хостинге в переменную OWNER_ID.")
+        return
+    await message.answer(HELP if is_owner(message) else GUEST_HELP, reply_markup=menu)
 
 
-@dp.message(F.document.file_name == DB_NAME)
+@dp.message(is_owner, F.document.file_name == DB_NAME)
 async def restore(message: Message, bot: Bot):
     """Переносит записи из присланного storage.json."""
     try:
@@ -236,7 +245,7 @@ async def restore(message: Message, bot: Bot):
     await message.answer(f"Перенесено записей: {added}.{warning}", reply_markup=menu)
 
 
-@dp.message(F.document)
+@dp.message(is_owner, F.document)
 async def save_file(message: Message, bot: Bot):
     name = (message.caption or message.document.file_name or "Без названия").strip().splitlines()[0]
     item_id = put({"cat": DEFAULT, "name": name[:200], "file_id": message.document.file_id})
@@ -244,7 +253,7 @@ async def save_file(message: Message, bot: Bot):
     await message.answer(f"Сохранено: {name[:200]}\nВ какой раздел?{warning}", reply_markup=category_buttons(item_id))
 
 
-@dp.message(F.photo | F.video | F.audio | F.voice | F.animation)
+@dp.message(is_owner, F.photo | F.video | F.audio | F.voice | F.animation)
 async def not_a_file(message: Message):
     await message.answer("Отправьте это как файл: скрепка → «Файл».")
 
@@ -255,7 +264,7 @@ async def show_category(message: Message):
     await message.answer(text, reply_markup=markup)
 
 
-@dp.message(F.text.regexp(r"(?i)^https?://\S+"))
+@dp.message(is_owner, F.text.regexp(LINK))
 async def save_link(message: Message, bot: Bot):
     # Первое слово - ссылка, остальное - название
     url, _, title = message.text.strip().partition(" ")
@@ -272,7 +281,8 @@ async def search(message: Message):
     query = message.text.lower().strip()
     found = [(i, x) for i, x in db["items"].items() if query in x["name"].lower()][::-1][:30]
     if not found:
-        await message.answer("Ничего не нашёл. Чтобы сохранить, пришлите файл или ссылку.")
+        hint = " Чтобы сохранить, пришлите файл или ссылку." if is_owner(message) else ""
+        await message.answer("Ничего не нашёл." + hint)
         return
     rows = [[button(x["name"][:60], f"get:{i}")] for i, x in found]
     await message.answer("Нашёл:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
@@ -291,17 +301,21 @@ async def turn_page(call: CallbackQuery):
 @dp.callback_query()
 async def item_action(call: CallbackQuery, bot: Bot):
     action, item_id, *rest = call.data.split(":")
+    if action != "get" and not is_owner(call):
+        await call.answer("Это может только владелец.")
+        return
     item = db["items"].get(item_id)
     if item is None:
         await call.answer("Уже удалено.")
         return
     await call.answer()
     if action == "get":
+        controls = item_buttons(item_id) if is_owner(call) else None
         if "file_id" in item:
-            await call.message.answer_document(item["file_id"], caption=item["name"], reply_markup=item_buttons(item_id))
+            await call.message.answer_document(item["file_id"], caption=item["name"], reply_markup=controls)
         else:
             text = item["url"] if item["name"] == item["url"] else f"{item['name']}\n{item['url']}"
-            await call.message.answer(text, reply_markup=item_buttons(item_id))
+            await call.message.answer(text, reply_markup=controls)
     elif action == "cat":
         item["cat"] = int(rest[0])
         warning = await save(bot)
